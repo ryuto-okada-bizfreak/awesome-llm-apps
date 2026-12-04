@@ -1,0 +1,114 @@
+name: Sync Upstream
+
+# 本家リポジトリ (Shubhamsaboo/awesome-llm-apps) の main ブランチの更新を
+# このフォークの main ブランチへ毎週自動で取り込む。
+#
+# 注意:
+#   本家で .github/workflows/ 配下のファイルが変更されている場合、
+#   GITHUB_TOKEN では push できない（workflows 権限を付与できないため）。
+#   その場合は `workflow` スコープ付きの Personal Access Token
+#   （Fine-grained なら Contents と Workflows の Read and write）を
+#   リポジトリシークレット `SYNC_TOKEN` に登録すると、そちらが使われる。
+
+on:
+  schedule:
+    # 毎週月曜 00:23 UTC（日本時間 月曜 09:23）
+    - cron: "23 0 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM_REPO: Shubhamsaboo/awesome-llm-apps
+  UPSTREAM_BRANCH: main
+  TARGET_BRANCH: main
+
+jobs:
+  sync:
+    name: Merge upstream main
+    # フォーク元（本家）でこのワークフローが動かないようにする
+    if: github.repository != 'Shubhamsaboo/awesome-llm-apps'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+      - name: Check for new commits
+        id: check
+        run: |
+          behind=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+          echo "本家より ${behind} コミット遅れています。"
+
+      - name: Merge upstream
+        id: merge
+        if: steps.check.outputs.behind != '0'
+        run: |
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}" \
+               -m "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} into ${TARGET_BRANCH}"; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "::error::本家との間でマージコンフリクトが発生しました。手動で解消してください。"
+            git diff --name-only --diff-filter=U | sed 's/^/  - /'
+            git merge --abort
+            exit 1
+          fi
+
+      - name: Push
+        if: steps.check.outputs.behind != '0' && steps.merge.outputs.conflict == 'false'
+        run: git push origin "HEAD:${TARGET_BRANCH}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Upstream sync"
+            echo "- upstream: \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`"
+            echo "- 取り込み対象コミット数: ${{ steps.check.outputs.behind || 'n/a' }}"
+            echo "- 結果: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Upstream sync failed"
+          existing=$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+            --jq "[.[] | select(.title == \"${title}\" and (.pull_request | not))][0].number // empty")
+          body="本家 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` の自動取り込みに失敗しました。
+
+          - 実行ログ: ${RUN_URL}
+          - 想定される原因: マージコンフリクト、または本家のワークフローファイル変更による push 拒否（SYNC_TOKEN 未設定）
+
+          手動で \`git fetch upstream && git merge upstream/${UPSTREAM_BRANCH}\` を実行して解消してください。"
+          if [ -n "${existing}" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${existing}/comments" -f body="${body}" > /dev/null
+            echo "既存の Issue #${existing} にコメントしました。"
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/issues" -f title="${title}" -f body="${body}" > /dev/null
+            echo "Issue を作成しました。"
+          fi
